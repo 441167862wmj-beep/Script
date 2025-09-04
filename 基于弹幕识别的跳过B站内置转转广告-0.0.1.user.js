@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         基于弹幕识别的跳过B站内置转转广告
+// @name         基于弹幕识别的跳过B站内置广告
 // @namespace    http://tampermonkey.net/
-// @version      0.0.1
-// @description  爬取B站视频弹幕进行识别，识别到关键弹幕后跳过视频内置转转广告时间
+// @version      0.0.2
+// @description  爬取B站视频弹幕进行识别，识别到关键弹幕后跳过视频内置广告时间
 // @match        https://www.bilibili.com/video/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addStyle
