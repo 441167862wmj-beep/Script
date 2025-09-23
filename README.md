@@ -4,12 +4,12 @@
 
 这是一个UserScript脚本，用于在Bilibili（B站）视频页面中，通过分析弹幕（danmu）自动识别并跳过内置广告。脚本基于弹幕中的时间指令（如“快进到X分”）来检测可能的广告起始点（A）和结束点（B），并在视频播放到A时自动跳转到B。版本0.1新增了“快进指令提权”（优先保留并提升“快进到”等指令的权重）和“发布时长剔除”（排除视频开头表示“发布X分钟”的无关弹幕）功能。
 
-作者：能代noshiro
-Github: https://github.com/441167862wmj-beep/Script
-Bilibili: https://space.bilibili.com/191148146
-Youtube: https://www.youtube.com/@%E8%83%BD%E4%BB%A3-x2d
-抖音/Tiktok：考虑发布中
-小红书：考虑发布中
+- **作者**：能代noshiro
+- **Github**: https://github.com/441167862wmj-beep/Script
+- **Bilibili**: https://space.bilibili.com/191148146
+- **Youtube**: https://www.youtube.com/@%E8%83%BD%E4%BB%A3-x2d
+- **抖音/Tiktok**：考虑发布中
+- **小红书**：考虑发布中
 
 ## 功能概述
 
