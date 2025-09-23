@@ -22,9 +22,8 @@
    - Edge：安装Tampermonkey或类似扩展。
 
 2. **安装脚本**：
-   - 下载脚本文件（[基于弹幕识别的跳过B站内置广告（v0.1 快进提权 + 发布时长剔除）-0.1.user.js](script.user.js)）。
+   - 通过Greasy Fork下载脚本文件(https://greasyfork.org/zh-CN/scripts/545741-%E5%9F%BA%E4%BA%8E%E5%BC%B9%E5%B9%95%E8%AF%86%E5%88%AB%E7%9A%84%E8%B7%B3%E8%BF%87b%E7%AB%99%E5%86%85%E7%BD%AE%E5%B9%BF%E5%91%8A)。
    - 在Tampermonkey仪表盘中，点击“+”新建脚本，或直接拖拽文件导入。
-   - 或者，通过Greasy Fork或其他脚本托管平台安装（如果已上传）。
 
 3. **权限**：
    - 脚本需要`GM_xmlhttpRequest`和`GM_addStyle`权限，用于获取弹幕XML和添加UI样式。
