@@ -1,4 +1,4 @@
-# 基于弹幕识别的跳过B站内置广告（v0.1 快进提权 + 发布时长剔除）
+# 基于弹幕识别的跳过B站内置广告（v0.2）
 
 [![Tampermonkey](https://img.shields.io/badge/Tampermonkey-Compatible-blue)](https://www.tampermonkey.net/) [![Bilibili](https://img.shields.io/badge/Platform-Bilibili-red)](https://www.bilibili.com/) [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
