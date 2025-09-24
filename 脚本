@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         基于弹幕识别的跳过B站内置广告（v0.1）
 // @namespace    http://tampermonkey.net/
-// @version      0.1.4
-// @description  识别多种时间格式，UI简化。
+// @version      0.1.5
+// @description  识别多种时间格式，UI简化。监控 BV 变化并重启脚本（每 10s）
 // @match        https://www.bilibili.com/video/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addStyle
@@ -11,6 +11,7 @@
 
 (function(){ 'use strict';
 
+/* ========== 配置 ========== */
 const CONFIG = {
   maxDanmuLoad: 6000,
   fetchRetries: 3,
@@ -41,22 +42,51 @@ const CONFIG = {
   POSTAGE_WINDOW_SECONDS: 25,
   POSTAGE_TARGET_SECONDS: 60,
   TARGET_GROUP_WINDOW: 4,
+
+  // 低权重特殊数字弹幕
+  lowWeightTokens: ['9.9','111','555','233','444','333','222','911','0721','250','38','711','1024','2048','315','918','123'],
+  lowWeightMultiplier: 0.01,
+
+  // 过早触发剔除阈值（秒）
+  earliestIgnoreDeltaSeconds: 30,
 };
 
+/* ========== 关键词 ========== */
 const TIME_KEYWORDS = ['跳伞','跳','快进','空降','跳过','跳至','快进到','加速','向右','右','→','朗','郎','侠','绯红之王','向右下','右下'];
 const WEIGHT_A_KEYWORDS = ['0帧起手','零帧起手','丝滑','起手','0帧','变声期','触发连招','连招','回马枪','加速时间','广告','广告跳过','不想看','广告点','触发','起招','起手帧','感谢甲方','恭喜恰饭','高能预警','贴脸开大'];
 const WEIGHT_B_KEYWORDS = ['欢迎回来','欢迎回','感谢侠','感谢郎','感谢朗','感谢绯红之王','谢谢回来','指挥部','感谢指挥部'];
 
-const state = { video: null, cid: null, danmuCount: 0, isAnalyzing: false, jumpRules: new Map(), lastCandidatesLog: [] };
+/* ========== 状态对象（全局） ========== */
+const state = {
+  runId: 0,
+  video: null,
+  cid: null,
+  danmuCount: 0,
+  isAnalyzing: false,
+  jumpRules: new Map(),
+  lastCandidatesLog: [],
+  videoListenerRef: null,
+  mutationObserver: null,
+  uiRootId: 'bili-ad-skip-ui-root',
+  bvMonitorId: null,
+  lastBV: null,
+  pendingTimeouts: [],
+  gmRequestSeq: 0,
+  activeRequestSeqs: new Set(),
+  uiCreated: false,
+};
 
-/* ---------- UI ---------- */
+/* ========== UI ========== */
 function createUI(){
-  if(document.getElementById('bili-ad-skip-ui-root')) return;
-  const root = document.createElement('div'); root.id='bili-ad-skip-ui-root';
-  root.style.cssText='position:fixed;top:18px;right:18px;z-index:2147483647;font-family:Microsoft YaHei,Arial;';
+  const existing = document.getElementById(state.uiRootId);
+  if(existing) return;
+
+  const root = document.createElement('div'); root.id = state.uiRootId;
+  root.style.cssText = 'position:fixed;top:78px;right:48px;z-index:2147483647;font-family:Microsoft YaHei,Arial;';
+
   const mini = document.createElement('div'); mini.id='bili-mini-ui';
   mini.style.cssText='background:rgba(0,10,26,0.95);color:#fff;border:2px solid #00a1d6;border-radius:10px;padding:8px 12px;cursor:pointer;box-shadow:0 8px 30px rgba(0,0,0,0.6);';
-  mini.innerHTML = `<div style="display:flex;align-items:center;gap:10px"><span id="bili-mini-status">跳点: 等待</span><button id="bili-expand-ui" style="background:transparent;border:none;color:#00a1d6;cursor:pointer;font-weight:700">打开</button></div>`;
+  mini.innerHTML = `<div style="display:flex;align-items:center;gap:10px"><span id="bili-mini-status">跳点: 等待</span><button id="bili-expand-ui" style="background:transparent;border:none;color:#00a1d6;cursor:pointer;font-weight:700">展开</button></div>`;
   root.appendChild(mini);
 
   const panel = document.createElement('div'); panel.id='bili-ad-skip-ui';
@@ -64,7 +94,7 @@ function createUI(){
   panel.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
       <div style="font-weight:700;font-size:15px">跳过助手（v0.1）</div>
-      <div><button id="bili-close-ui" style="background:rgba(0,161,214,0.12);border:none;color:#fff;padding:6px 8px;border-radius:6px;cursor:pointer">关闭</button></div>
+      <div><button id="bili-close-ui" style="background:rgba(0,161,214,0.12);border:none;color:#fff;padding:6px 8px;border-radius:6px;cursor:pointer">缩小</button></div>
     </div>
     <div style="display:flex;gap:10px;margin-bottom:10px;">
       <div style="flex:1;">
@@ -80,20 +110,35 @@ function createUI(){
   `;
   root.appendChild(panel);
   document.body.appendChild(root);
+  state.uiCreated = true;
+
   document.getElementById('bili-expand-ui').addEventListener('click', ()=>{ panel.style.display='block'; mini.style.display='none'; });
-  document.getElementById('bili-close-ui').addEventListener('click', ()=>{ panel.style.display='none'; mini.style.display='block'; addLog('UI 已隐藏（可点击打开）'); });
+  document.getElementById('bili-close-ui').addEventListener('click', ()=>{ panel.style.display='none'; mini.style.display='block'; addLog('UI 已隐藏（可点击展开）'); });
 }
 
+function removeUI(){
+  const el = document.getElementById(state.uiRootId);
+  if(el && el.parentNode) el.parentNode.removeChild(el);
+  state.uiCreated = false;
+}
+
+/* ========== 日志与显示 ========== */
 function addLog(msg){
-  const el=document.getElementById('bili-log');
+  const el = document.getElementById('bili-log');
   const line = `[${new Date().toLocaleTimeString()}] ${msg}`;
   if(el){
-    const p=document.createElement('div'); p.style.padding='6px 4px'; p.style.borderBottom='1px dashed rgba(255,255,255,0.04)'; p.textContent=line;
-    el.appendChild(p); el.scrollTop = el.scrollHeight;
-  }else console.log(line);
+    const p = document.createElement('div');
+    p.style.padding='6px 4px';
+    p.style.borderBottom='1px dashed rgba(255,255,255,0.04)';
+    p.textContent = line;
+    el.appendChild(p);
+    el.scrollTop = el.scrollHeight;
+  }else{
+    console.log(line);
+  }
 }
 function updateMiniStatus(textOrBool){
-  const el=document.getElementById('bili-mini-status');
+  const el = document.getElementById('bili-mini-status');
   if(!el) return;
   if(typeof textOrBool === 'boolean') el.textContent = textOrBool ? '跳点: 有' : '跳点: 无';
   else el.textContent = textOrBool;
@@ -101,7 +146,7 @@ function updateMiniStatus(textOrBool){
 function formatTime(sec){ sec = Math.floor(sec||0); const m=Math.floor(sec/60); const s=sec%60; return `${m}:${s.toString().padStart(2,'0')}`; }
 function normalizeText(s){ if(!s) return s; s = s.replace(/[０-９]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xFF10+0x30)); s = s.replace(/：/g,':').replace(/，/g,',').replace(/\s+/g,' ').trim(); return s; }
 
-/* ---------- 中文数字解析 ---------- */
+/* ========== 中文数字解析 ========== */
 const CN_NUM = { '零':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9,'十':10,'百':100 };
 function chineseToNumber(str){
   if(!str) return NaN; str = str.trim();
@@ -129,7 +174,7 @@ function parseNumberToken(tok){
   return isNaN(cn) ? NaN : cn;
 }
 
-/* ---------- 上下文判断：测量/数据 & 打分 & 快进指令 & 发布时长 ---------- */
+/* ========== 上下文判断 ========== */
 function isMeasurementContext(text){
   if(!text) return false;
   const lower = text.toLowerCase();
@@ -159,14 +204,12 @@ function isPostAgeContext(text){
   if(!text) return false;
   const raw = text.replace(/\s+/g,'');
   const kws = ['发布一分钟','发布于','发布后','刚出炉','刚发布','刚刚发布','刚发布','刚出','第一分钟','刚刚','发布','新鲜','热乎'];
-  for(const k of kws){
-    if(raw.indexOf(k) !== -1) return true;
-  }
+  for(const k of kws){ if(raw.indexOf(k) !== -1) return true; }
   if(/(?:发布|刚|刚刚|刚出炉).{0,6}[0-9零一二两三四五六七八九十百]{1,3}分/.test(text)) return true;
   return false;
 }
 
-/* ---------- 获取 CID / 弹幕 ---------- */
+/* ========== CID 解析 & 弹幕请求 ========== */
 async function resolveCid(){
   try{
     const initial = window.__INITIAL_STATE__ || window.__PLAYINFO__ || window.__playinfo__ || null;
@@ -202,40 +245,61 @@ async function resolveCid(){
   }catch(e){ console.error('resolveCid error', e); return null; }
 }
 
-function fetchDanmu(cid){
+function fetchDanmu(cid, runIdLocal){
   addLog(`开始请求弹幕 (cid=${cid})`);
   const url = `https://api.bilibili.com/x/v1/dm/list.so?oid=${cid}`;
   let attempt = 0;
   function doRequest(){
     attempt++;
+    const seq = ++state.gmRequestSeq;
+    state.activeRequestSeqs.add(seq);
     GM_xmlhttpRequest({
       method:'GET', url,
       onload(resp){
+        state.activeRequestSeqs.delete(seq);
+        if(runIdLocal !== state.runId){ addLog('弹幕响应来自旧 runId，忽略'); return; }
         if(resp.status===200 && resp.responseText){
           const xml = resp.responseText;
           const count = (xml.match(/<d\b/gi) || []).length;
           state.danmuCount = count;
           addLog(`初步弹幕数量: ${count}`);
-          if(count>0){ parseDanmuAndAnalyze(xml); return; }
+          if(count>0){ parseDanmuAndAnalyze(xml, runIdLocal); return; }
         }
         tryCommentXml(cid).then(res=>{
-          if(res){ const c=(res.match(/<d\b/gi)||[]).length; state.danmuCount=c; addLog(`fallback XML 条数: ${c}`); if(c>0){ parseDanmuAndAnalyze(res); return; } }
-          if(attempt < CONFIG.fetchRetries){ addLog(`重试 list.so（第 ${attempt+1} 次）`); setTimeout(doRequest, CONFIG.fetchRetryDelayMs*attempt); }
+          if(runIdLocal !== state.runId){ addLog('fallback XML 来自旧 runId，忽略'); return; }
+          if(res){ const c=(res.match(/<d\b/gi)||[]).length; state.danmuCount=c; addLog(`fallback XML 条数: ${c}`); if(c>0){ parseDanmuAndAnalyze(res, runIdLocal); return; } }
+          if(attempt < CONFIG.fetchRetries){ addLog(`重试 list.so（第 ${attempt+1} 次）`); const to = setTimeout(doRequest, CONFIG.fetchRetryDelayMs*attempt); state.pendingTimeouts.push(to); }
           else addLog('未能通过 XML 接口获取到弹幕，可能受限（登录/权限）');
         });
       },
-      onerror(err){ addLog(`弹幕请求错误: ${err}`); if(attempt < CONFIG.fetchRetries) setTimeout(doRequest, CONFIG.fetchRetryDelayMs*attempt); else addLog('请求出错'); }
+      onerror(err){
+        state.activeRequestSeqs.delete(seq);
+        addLog(`弹幕请求错误: ${err}`);
+        if(attempt < CONFIG.fetchRetries){ const to = setTimeout(doRequest, CONFIG.fetchRetryDelayMs*attempt); state.pendingTimeouts.push(to); }
+        else addLog('请求出错');
+      }
     });
   }
   doRequest();
 }
+
 function tryCommentXml(cid){
   return new Promise((resolve)=>{ const url=`https://comment.bilibili.com/${cid}.xml`; GM_xmlhttpRequest({ method:'GET', url, onload(r){ if(r.status===200 && r.responseText) resolve(r.responseText); else resolve(null); }, onerror(){ resolve(null); } }); });
 }
 
-/* ---------- 解析 & 识别主逻辑（包含发布时长剔除 & 权重优先选择 & 目标合并 & 顶级阈值检查） ---------- */
-function parseDanmuAndAnalyze(xml){
+/* ========== 解析 & 识别主逻辑 ========== */
+function countNonTimeChars(s){
+  if(!s) return 0;
+  let t = s.replace(/[0-9０-９]/g,'');
+  t = t.replace(/[零一二两三四五六七八九十百千]/g,'');
+  t = t.replace(/分|分钟|秒|:|：|\.|，|,|%|\(|\)|\?|！|\!|\/|\\|→|>/g,'');
+  t = t.replace(/[A-Za-z]/g,'').replace(/\s+/g,'');
+  return t.length;
+}
+
+function parseDanmuAndAnalyze(xml, runIdLocal){
   try{
+    if(runIdLocal !== state.runId){ addLog('parseDanmuAndAnalyze 来自旧 runId，忽略'); return; }
     addLog('解析弹幕中...');
     const parser = new DOMParser();
     const doc = parser.parseFromString(xml, 'text/xml');
@@ -248,21 +312,13 @@ function parseDanmuAndAnalyze(xml){
       const txt = (d.textContent||'').replace(/\u3000/g,' ').replace(/\u00A0/g,' ').trim();
       items.push({ time: t, text: txt });
     }
-    analyzeItems(items);
+    analyzeItems(items, runIdLocal);
   }catch(e){ addLog('解析出错: ' + (e.message||e)); }
 }
 
-function countNonTimeChars(s){
-  if(!s) return 0;
-  let t = s.replace(/[0-9０-９]/g,'');
-  t = t.replace(/[零一二两三四五六七八九十百千]/g,'');
-  t = t.replace(/分|分钟|秒|:|：|\.|，|,|%|\(|\)|\?|\！|\!|\/|\\|→|>/g,'');
-  t = t.replace(/[A-Za-z]/g,'').replace(/\s+/g,'');
-  return t.length;
-}
-
-function analyzeItems(items){
+function analyzeItems(items, runIdLocal){
   try{
+    if(runIdLocal !== state.runId){ addLog('analyzeItems 来自旧 runId，忽略'); return; }
     state.isAnalyzing = true;
     updateMiniStatus('分析中');
     const videoDuration = (state.video && state.video.duration) ? state.video.duration : 0;
@@ -282,8 +338,6 @@ function analyzeItems(items){
     const timeKwRegex = new RegExp(TIME_KEYWORDS.map(k=>k.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|'), 'i');
     const weightARegex = new RegExp(WEIGHT_A_KEYWORDS.map(k=>k.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|'), 'i');
     const weightBRegex = new RegExp(WEIGHT_B_KEYWORDS.map(k=>k.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|'), 'i');
-
-    const halfWeightWindow = Math.floor(CONFIG.weightWindowSeconds/2);
 
     addLog(`[${new Date().toLocaleTimeString()}] 初步识别候选（未严格过滤）开始`);
 
@@ -448,6 +502,21 @@ function analyzeItems(items){
 
     addLog(`初步识别候选（未严格过滤）: ${rawCandidates.length} 条`);
 
+    // 对常见垃圾数字弹幕进行大幅降权（如 9.9, 111, 233 等）
+    const lowTokSet = new Set(CONFIG.lowWeightTokens.map(t=>t.toString()));
+    const repeatedDigitsRegex = /(?<!\d)(\d)\1{2,}(?!\d)/; // 三个或以上重复数字，如 111, 333
+    for(const c of rawCandidates){
+      const txtNorm = (c.text || '').replace(/\s+/g,'').replace(/[０-９]/g,ch=>String.fromCharCode(ch.charCodeAt(0)-0xFF10+0x30));
+      let matchedLow = false;
+      for(const tk of lowTokSet){ if(txtNorm.indexOf(tk) !== -1){ matchedLow = true; break; } }
+      if(!matchedLow && repeatedDigitsRegex.test(txtNorm)) matchedLow = true;
+      if(matchedLow){
+        const old = c.weight || CONFIG.baseWeight;
+        c.weight = (c.weight || CONFIG.baseWeight) * CONFIG.lowWeightMultiplier;
+        c.reasons = (c.reasons||[]).concat([`包含低权重数字弹幕（降权 x${CONFIG.lowWeightMultiplier}）`]);
+      }
+    }
+
     // 过滤阶段
     const filtered = [];
     for(const c of rawCandidates){
@@ -471,7 +540,7 @@ function analyzeItems(items){
     addLog(`严格过滤后（含降权）候选数：${filtered.length}`);
     if(filtered.length === 0){ addLog('无有效时间弹幕候选（被过滤或静默剔除）'); state.isAnalyzing=false; updateMiniStatus(false); return; }
 
-    // 合并 target -> triggers（先按 exact target 收集）
+    // 合并 target -> triggers
     const targetMap = new Map();
     for(const c of filtered){
       if(!targetMap.has(c.target)) targetMap.set(c.target, []);
@@ -497,6 +566,20 @@ function analyzeItems(items){
           last.targets.push(entry.target);
           last.arr = last.arr.concat(entry.arr);
         }else grouped.push({ targets: [entry.target], arr: entry.arr.slice() });
+      }
+    }
+
+    // 对每组进行过早触发弹幕剔除（如果有明显早于中位的触发）
+    for(const g of grouped){
+      const triggers = g.arr.map(x=>x.trigger).sort((a,b)=>a-b);
+      if(triggers.length>=3){
+        const median = triggers[Math.floor(triggers.length/2)];
+        const originalLen = g.arr.length;
+        const filteredArr = g.arr.filter(x=> !(x.trigger < median - CONFIG.earliestIgnoreDeltaSeconds));
+        if(filteredArr.length >= 2 && filteredArr.length < originalLen){
+          addLog(`剔除过早触发弹幕：原 ${originalLen} 条 -> 剔除 ${originalLen - filteredArr.length} 条（>= ${CONFIG.earliestIgnoreDeltaSeconds}s 早于中位）`);
+          g.arr = filteredArr.sort((a,b)=>a.trigger - b.trigger);
+        }
       }
     }
 
@@ -621,10 +704,15 @@ function analyzeItems(items){
   }catch(e){ console.error(e); addLog('分析异常: '+(e.message||e)); state.isAnalyzing=false; updateMiniStatus(false); }
 }
 
-/* ---------- video 监听 ---------- */
+/* ========== video 监听 ========== */
 function initVideoListener(){
   try{
-    state.video && state.video.addEventListener('timeupdate', function(){
+    if(!state.video) return;
+    // 若已绑定过 listener，先移除
+    if(state.videoListenerRef && typeof state.video.removeEventListener === 'function'){
+      try{ state.video.removeEventListener('timeupdate', state.videoListenerRef); }catch(e){}
+    }
+    const onTimeUpdate = function(){
       const ct = this.currentTime;
       if(state.jumpRules.size===0) return;
       for(const [trigger,target] of state.jumpRules.entries()){
@@ -634,14 +722,54 @@ function initVideoListener(){
           state.jumpRules.delete(trigger);
         }
       }
-    });
+    };
+    state.videoListenerRef = onTimeUpdate;
+    state.video.addEventListener('timeupdate', onTimeUpdate);
   }catch(e){ console.warn(e); }
 }
 
-/* ---------- 初始化 ---------- */
+/* ========== 清理 / 终止 ========== */
+function teardown(){
+  addLog('开始 teardown：清理旧状态与 UI');
+  // 增加 runId 以使旧回调不再生效
+  state.runId = (state.runId || 0) + 1;
+
+  // 移除 UI
+  try{ removeUI(); }catch(e){ console.warn(e); }
+
+  // 移除 video 事件
+  try{
+    if(state.video && state.videoListenerRef) state.video.removeEventListener('timeupdate', state.videoListenerRef);
+  }catch(e){ console.warn(e); }
+  state.videoListenerRef = null;
+  state.video = null;
+
+  // 断开 mutationObserver
+  try{ if(state.mutationObserver) { state.mutationObserver.disconnect(); state.mutationObserver = null; } }catch(e){}
+
+  // 清除 pending timeouts
+  try{ state.pendingTimeouts.forEach(t=>clearTimeout(t)); state.pendingTimeouts = []; }catch(e){}
+
+  // 取消 active GM 请求标记（回调会被 runId 检查忽略）
+  try{ state.activeRequestSeqs.clear(); }catch(e){}
+
+  // 清除 jump rules 等
+  try{ state.jumpRules.clear(); }catch(e){}
+  state.lastCandidatesLog = [];
+  state.danmuCount = 0;
+  state.isAnalyzing = false;
+}
+
+/* ========== 初始化流程 ========== */
 async function runOnce(){
+  // 每次运行前，确保已有旧 run 清理（避免冲突）
+  teardown();
+  const myRunId = ++state.runId;
+  addLog('脚本启动（runId=' + myRunId + '）');
+
   createUI();
-  addLog('脚本已加载（v0.1 快进提权 + 发布时长剔除 + 目标合并 + 顶级阈值检查）');
+  addLog('脚本已加载（v0.1.5：新增低权重数字弹幕降权 + 过早触发剔除 + BV监控重启）');
+
   function findVideo(){
     state.video = document.querySelector('video');
     if(state.video){ addLog('检测到 video 元素'); initVideoListener(); return true; }
@@ -649,15 +777,89 @@ async function runOnce(){
   }
   if(!findVideo()){
     addLog('等待 video 元素加载...');
-    const obs = new MutationObserver(()=>{ if(findVideo()) obs.disconnect(); });
+    const obs = new MutationObserver(()=>{ if(findVideo()){ try{ obs.disconnect(); }catch(e){} } });
     obs.observe(document.body, { childList:true, subtree:true });
+    state.mutationObserver = obs;
   }
+
   const cid = await resolveCid();
-  if(cid){ state.cid = cid; addLog('获取到 CID: '+cid); fetchDanmu(cid); }
+  if(cid){ state.cid = cid; addLog('获取到 CID: '+cid); fetchDanmu(cid, myRunId); }
   else addLog('无法获取 CID，请刷新页面或检查视频');
 }
 
-if(document.readyState === 'complete' || document.readyState === 'interactive'){ setTimeout(runOnce, 300); }
-else window.addEventListener('load', runOnce);
+/* ========== BV 监控（每隔 10s） + history hook（更快速响应 SPA 路由） ========== */
+function getBVFromHref(){
+  const m = location.href.match(/(BV[0-9A-Za-z]+)/);
+  return m ? m[1] : null;
+}
 
+function startBVMonitor(){
+  // 防止重复创建
+  if(state.bvMonitorId !== null) return;
+
+  // 先初始化 lastBV
+  state.lastBV = getBVFromHref();
+
+  // history API hook（捕获 pushState/replaceState）
+  (function(history){
+    const push = history.pushState;
+    const replace = history.replaceState;
+    history.pushState = function(stateArg){
+      const ret = push.apply(history, arguments);
+      window.dispatchEvent(new Event('locationchange'));
+      return ret;
+    };
+    history.replaceState = function(stateArg){
+      const ret = replace.apply(history, arguments);
+      window.dispatchEvent(new Event('locationchange'));
+      return ret;
+    };
+  })(window.history);
+
+  window.addEventListener('popstate', ()=> window.dispatchEvent(new Event('locationchange')));
+  window.addEventListener('locationchange', ()=> {
+    const bv = getBVFromHref();
+    if(bv && bv !== state.lastBV){
+      addLog(`locationchange 触发：BV 变化 ${state.lastBV} -> ${bv}，将重启脚本`);
+      restartForNewBV(bv);
+    }
+  });
+
+  // 10s 轮询备份
+  state.bvMonitorId = setInterval(()=>{
+    try{
+      const bv = getBVFromHref();
+      if(bv && bv !== state.lastBV){
+        addLog(`轮询检测到 BV 号改变: ${state.lastBV} → ${bv} ，重启脚本`);
+        restartForNewBV(bv);
+      }
+    }catch(e){ console.warn(e); }
+  }, 10000);
+}
+
+function stopBVMonitor(){
+  if(state.bvMonitorId !== null){ clearInterval(state.bvMonitorId); state.bvMonitorId = null; }
+}
+
+function restartForNewBV(newBv){
+  try{
+    const old = state.lastBV;
+    state.lastBV = newBv;
+    // teardown + runOnce
+    teardown();
+    // 等短暂时间再 run（确保 DOM 清理完成）
+    const to = setTimeout(()=>{ runOnce(); }, 200);
+    state.pendingTimeouts.push(to);
+  }catch(e){ console.warn(e); }
+}
+
+/* ========== 启动 ========== */
+(function boot(){
+  // 启动 BV 监控（一次性）
+  startBVMonitor();
+
+  if(document.readyState === 'complete' || document.readyState === 'interactive'){ setTimeout(runOnce, 300); }
+  else window.addEventListener('load', runOnce);
 })();
+
+})(); // end
